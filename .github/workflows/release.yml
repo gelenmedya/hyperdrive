@@ -1,0 +1,63 @@
+# A tag vX.Y.Z builds hyperdrive's zips and publishes them as a release: rclone's official Windows build for each processor, taken
+# from downloads.rclone.org only after the release's signed SHA256SUMS has been checked against rclone's signing key, with nothing
+# of rclone changed. The version of rclone is the one in rclone.txt.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # rclone's release signing key (https://rclone.org/release_signing/, also in DNS: `dig key.rclone.org txt`)
+      RCLONE_KEY: FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag is the version in VERSION
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [ "$v" = "$(tr -d '[:space:]' < VERSION)" ] || { echo "the tag $GITHUB_REF_NAME is not v$(cat VERSION)"; exit 1; }
+          echo "V=$v" >> "$GITHUB_ENV"
+          echo "R=$(tr -d '[:space:]' < rclone.txt)" >> "$GITHUB_ENV"
+
+      - name: rclone's sums, signed by rclone's key
+        run: |
+          curl -fsSL https://rclone.org/KEYS -o KEYS
+          gpg --batch --import KEYS
+          curl -fsSL "https://downloads.rclone.org/v$R/SHA256SUMS" -o SHA256SUMS.asc
+          gpg --batch --status-fd 1 --verify SHA256SUMS.asc > verify.txt 2>/dev/null || { cat verify.txt; exit 1; }
+          grep -q "^\[GNUPG:\] VALIDSIG $RCLONE_KEY " verify.txt || { echo "SHA256SUMS is not signed by $RCLONE_KEY"; cat verify.txt; exit 1; }
+          gpg --batch --decrypt SHA256SUMS.asc > SHA256SUMS 2>/dev/null
+
+      - name: The zips
+        run: |
+          mkdir -p dist
+          curl -fsSL "https://raw.githubusercontent.com/rclone/rclone/v$R/COPYING" -o rclone-COPYING.txt
+          for pair in x64:amd64 arm64:arm64; do
+            arch="${pair%%:*}"; cpu="${pair##*:}"
+            up="rclone-v$R-windows-$cpu.zip"
+            curl -fsSL "https://downloads.rclone.org/v$R/$up" -o "$up"
+            grep " $up\$" SHA256SUMS | sha256sum -c -
+            rm -rf "stage-$arch" && mkdir "stage-$arch"
+            unzip -q -j "$up" "rclone-v$R-windows-$cpu/rclone.exe" -d "stage-$arch"
+            cp README.md LICENSE "stage-$arch/"
+            cp rclone-COPYING.txt "stage-$arch/RCLONE-LICENSE.txt"
+            (cd "stage-$arch" && zip -q -X "../dist/hyperdrive-$V-$arch.zip" rclone.exe README.md LICENSE RCLONE-LICENSE.txt)
+          done
+          (cd dist && sha256sum hyperdrive-*.zip > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -l)
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "hyperdrive $V" \
+            --notes "hyperdrive $V with rclone $R. Built by this repository's workflow from $GITHUB_REF_NAME ($GITHUB_SHA): rclone.exe is rclone's own Windows build from downloads.rclone.org, unchanged, checked against rclone's signed SHA256SUMS." \
+            dist/hyperdrive-$V-x64.zip dist/hyperdrive-$V-arm64.zip dist/SHA256SUMS.txt
